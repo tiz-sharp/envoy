@@ -1,0 +1,77 @@
+name: Fork build
+
+# Builds the release binary (`-c opt`, as upstream builds `envoyproxy/envoy:distroless-dev-<sha>`)
+# in the upstream build container, runs the tests of the changed code and uploads the stripped
+# binary. Upstream's own workflows are removed in this fork: they need upstream's remote build
+# execution.
+
+on:
+  push:
+    branches: [fork/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ENVOY_DOCKER_BUILD_DIR: /mnt/build
+  CACHE_KEY: bazel-opt-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', '.github/config.yml') }}
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check format and spelling
+      run: |
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
+        ./ci/run_envoy_docker.sh '
+          bazel run //tools/code_format:check_format -- check \
+          && bazel run //tools/spelling:check_spelling_pedantic -- check'
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+          /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
+        df -h / /mnt
+    - uses: actions/checkout@v4
+    - name: Restore Bazel disk cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/cache
+        key: ${{ env.CACHE_KEY }}-${{ github.sha }}
+        restore-keys: ${{ env.CACHE_KEY }}-
+    - name: Build and test
+      timeout-minutes: 330
+      run: |
+        ./ci/run_envoy_docker.sh '
+          set -e
+          OPTS="-c opt --jobs=4 --disk_cache=/build/cache"
+          bazel --output_base=/build/base build $OPTS //source/exe:envoy-static.stripped
+          bazel --output_base=/build/base test $OPTS --test_output=errors \
+            //test/common/http/http1:balsa_parser_test \
+            //test/common/http/http1:codec_impl_test \
+            //test/common/http:utility_test \
+            //test/integration:websocket_integration_test
+          cp -L bazel-bin/source/exe/envoy-static.stripped /build/envoy'
+    - name: Save Bazel disk cache
+      if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/cache
+        key: ${{ env.CACHE_KEY }}-${{ github.sha }}
+    - uses: actions/upload-artifact@v4
+      with:
+        name: envoy-${{ github.sha }}
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/envoy
+        retention-days: 30
