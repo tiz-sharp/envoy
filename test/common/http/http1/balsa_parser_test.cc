@@ -39,6 +39,18 @@ private:
   std::vector<std::string> header_names_;
 };
 
+// Records the method when the headers are complete: the parser frees them with the message.
+class MethodRecordingCallbacks : public RecordingCallbacks {
+public:
+  CallbackResult onHeadersComplete() override {
+    method_ = std::string(parser_->methodName());
+    return CallbackResult::Success;
+  }
+
+  const Parser* parser_ = nullptr;
+  std::string method_;
+};
+
 TEST(BalsaParserHeaderNameValidationTest, ParsesHeaderNameContainingEveryTokenCharacter) {
   std::string request = "GET / HTTP/1.1\r\n";
   request += kValidHttpTokenCharacters;
@@ -96,24 +108,26 @@ TEST(BalsaParserMethodValidationTest, ParsesCustomMethodContainingEveryTokenChar
   request += kValidHttpTokenCharacters;
   request += " / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, true);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ(kValidHttpTokenCharacters, parser.methodName());
+  EXPECT_EQ(kValidHttpTokenCharacters, callbacks.method_);
 }
 
 // The QUERY method of RFC 10008 is accepted without opting in to custom methods.
 TEST(BalsaParserMethodValidationTest, ParsesQueryMethod) {
   const std::string request = "QUERY / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, false);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ("QUERY", parser.methodName());
+  EXPECT_EQ("QUERY", callbacks.method_);
 }
 
 TEST(BalsaParserMethodValidationTest, RejectsQueryMethodWhenRuntimeGuardDisabled) {
@@ -138,12 +152,13 @@ TEST(BalsaParserMethodValidationTest, ParsesGetMethodWhenRuntimeGuardDisabled) {
 
   const std::string request = "GET / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, false);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ("GET", parser.methodName());
+  EXPECT_EQ("GET", callbacks.method_);
 }
 
 // QUERY is still accepted via `allow_custom_methods` when the runtime guard is disabled, because
@@ -154,12 +169,13 @@ TEST(BalsaParserMethodValidationTest, ParsesQueryMethodWithCustomMethodsWhenRunt
 
   const std::string request = "QUERY / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, true);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ("QUERY", parser.methodName());
+  EXPECT_EQ("QUERY", callbacks.method_);
 }
 
 // The header buffer is freed when a message completes, not when the next one starts, so an idle
