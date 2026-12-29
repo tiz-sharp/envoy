@@ -29,9 +29,7 @@ jobs:
     - name: Check format and spelling
       run: |
         sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
-        ./ci/run_envoy_docker.sh '
-          bazel run //tools/code_format:check_format -- check \
-          && bazel run //tools/spelling:check_spelling_pedantic -- check'
+        ./ci/run_envoy_docker.sh .github/fork-build.sh format
 
   build:
     runs-on: ubuntu-24.04
@@ -55,17 +53,7 @@ jobs:
         restore-keys: ${{ steps.cache.outputs.key }}-
     - name: Build and test
       timeout-minutes: 330
-      run: |
-        ./ci/run_envoy_docker.sh '
-          set -e
-          OPTS="-c opt --jobs=4 --disk_cache=/build/cache"
-          bazel --output_base=/build/base build $OPTS //source/exe:envoy-static.stripped
-          bazel --output_base=/build/base test $OPTS --test_output=errors \
-            //test/common/http/http1:balsa_parser_test \
-            //test/common/http/http1:codec_impl_test \
-            //test/common/http:utility_test \
-            //test/integration:websocket_integration_test
-          cp -L bazel-bin/source/exe/envoy-static.stripped /build/envoy'
+      run: ./ci/run_envoy_docker.sh .github/fork-build.sh build
     - name: Save Bazel disk cache
       if: always()
       uses: actions/cache/save@v4
