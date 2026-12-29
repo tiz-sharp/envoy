@@ -212,12 +212,6 @@ size_t BalsaParser::execute(const char* slice, size_t len) {
   ASSERT(status_ != ParserStatus::Error);
 
   if (len > 0 && !first_byte_processed_) {
-    if (first_message_) {
-      first_message_ = false;
-    } else {
-      framer_.Reset();
-    }
-
     if (message_type_ == MessageType::Response && *slice != kResponseFirstByte) {
       status_ = ParserStatus::Error;
       error_message_ = "HPE_INVALID_CONSTANT";
@@ -236,6 +230,7 @@ size_t BalsaParser::execute(const char* slice, size_t len) {
       ((message_type_ == MessageType::Response && hasTransferEncoding()) ||
        !headers_.content_length_valid())) {
     MessageDone();
+    resetIfMessageDone();
     return 0;
   }
 
@@ -245,7 +240,18 @@ size_t BalsaParser::execute(const char* slice, size_t len) {
     return 0;
   }
 
-  return framer_.ProcessInput(slice, len);
+  const size_t consumed = framer_.ProcessInput(slice, len);
+  resetIfMessageDone();
+  return consumed;
+}
+
+void BalsaParser::resetIfMessageDone() {
+  // Reset outside of the framer callbacks, once the message is complete, rather than when the next
+  // message starts: this frees the header buffer, which an idle keep-alive connection or an
+  // upgraded one (that sends no other message) would otherwise hold for its whole lifetime.
+  if (!first_byte_processed_ && status_ != ParserStatus::Error) {
+    framer_.Reset();
+  }
 }
 
 void BalsaParser::resume() {

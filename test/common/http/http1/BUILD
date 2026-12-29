@@ -56,6 +56,7 @@ envoy_cc_test(
     rbe_pool = "linux_x64_small",
     deps = [
         "//source/common/http/http1:balsa_parser_lib",
+        "//test/common/memory:memory_test_utility_lib",
         "//test/test_common:test_runtime_lib",
     ],
 )

@@ -4,8 +4,10 @@
 
 #include "source/common/http/http1/balsa_parser.h"
 
+#include "test/common/memory/memory_test_utility.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -158,6 +160,25 @@ TEST(BalsaParserMethodValidationTest, ParsesQueryMethodWithCustomMethodsWhenRunt
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
   EXPECT_EQ("QUERY", parser.methodName());
+}
+
+// The header buffer is freed when a message completes, not when the next one starts, so an idle
+// keep-alive connection or an upgraded one, which sends no other message, does not hold it.
+TEST(BalsaParserMemoryTest, FreesHeaderBufferWhenMessageCompletes) {
+  const std::string request =
+      absl::StrCat("GET / HTTP/1.1\r\nx-pad: ", std::string(8192, 'a'), "\r\n\r\n");
+  RecordingCallbacks callbacks;
+  BalsaParser parser(MessageType::Request, &callbacks, 64 * 1024, false, false);
+
+  Memory::TestUtil::MemoryTest memory_test;
+  EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_MEMORY_LE(memory_test.consumedBytes(), 1024);
+
+  // The parser still handles the next message on the connection.
+  EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_EQ(2u, callbacks.headerNames().size());
 }
 
 } // namespace
