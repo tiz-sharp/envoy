@@ -1,0 +1,95 @@
+name: Fork build
+
+# Builds the release binary (`-c opt`, as upstream builds `envoyproxy/envoy:distroless-dev-<sha>`)
+# in the upstream build container, runs the tests of the changed code and uploads the stripped
+# binary. Upstream's own workflows are removed in this fork: they need upstream's remote build
+# execution. The image job puts that binary in upstream's image of the same release
+# (.github/fork-base-image) and pushes it to ghcr.io/<owner>/envoy:<branch>-<sha>.
+
+on:
+  push:
+    branches: [fork/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ENVOY_DOCKER_BUILD_DIR: /mnt/build
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check format and spelling
+      run: |
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
+        ./ci/run_envoy_docker.sh .github/fork-build.sh format
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+          /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
+        df -h / /mnt
+    - uses: actions/checkout@v4
+    - name: Cache key
+      id: cache
+      run: echo "key=bazel-opt-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', '.github/config.yml') }}" >> "$GITHUB_OUTPUT"
+    - name: Restore Bazel disk cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/cache
+        key: ${{ steps.cache.outputs.key }}-${{ github.sha }}
+        restore-keys: ${{ steps.cache.outputs.key }}-
+    - name: Build and test
+      timeout-minutes: 330
+      run: ./ci/run_envoy_docker.sh .github/fork-build.sh build
+    - name: Save Bazel disk cache
+      if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/cache
+        key: ${{ steps.cache.outputs.key }}-${{ github.sha }}
+    - uses: actions/upload-artifact@v4
+      with:
+        name: envoy-${{ github.sha }}
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/envoy
+        retention-days: 30
+
+  image:
+    needs: [format, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        sparse-checkout: .github
+    - uses: actions/download-artifact@v4
+      with:
+        name: envoy-${{ github.sha }}
+        path: image
+    - name: Build and push
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        base=$(cat .github/fork-base-image)
+        ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/envoy:${GITHUB_REF_NAME#fork/}-${GITHUB_SHA::8}"
+        printf 'FROM %s\nCOPY --chmod=755 envoy /usr/local/bin/envoy\n' "$base" > image/Dockerfile
+        echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        docker build -t "$ref" image
+        docker push "$ref"
+        echo "### $(docker inspect --format '{{index .RepoDigests 0}}' "$ref")" >> "$GITHUB_STEP_SUMMARY"
