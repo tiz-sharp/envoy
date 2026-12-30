@@ -495,7 +495,8 @@ TEST(HttpUtility, H1H2H1WebSocketSynthesizesAccept) {
 
   TestResponseHeaderMapImpl response = {{":status", "200"}};
   Utility::transformUpgradeResponseFromH2toH1(response, "websocket", key);
-  EXPECT_TRUE(Utility::isWebSocketUpgradeRequest(response));
+  EXPECT_TRUE(Utility::isUpgrade(response));
+  EXPECT_EQ("websocket", response.get_("upgrade"));
   EXPECT_EQ("101", response.getStatusValue());
   EXPECT_EQ("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", response.get_("sec-websocket-accept"));
 
