@@ -9,7 +9,9 @@ two fixes on top, both also proposed upstream:
 
 `.github/workflows/follow.yml` runs once a day. When upstream tags a newer v1.40 release, it puts the two fixes on it
 as `fork/<tag>-ws`, builds the release binary in upstream's build container, runs the tests of the changed code, and
-pushes upstream's distroless image of that tag with this binary to `ghcr.io/tiz-sharp/envoy:<tag>-ws-<sha8>`. The
-run's summary has the image digest. A run that fails, on a conflict, the build or a test, is the notice.
+pushes upstream's distroless image of that tag with this binary to `ghcr.io/tiz-sharp/envoy:<tag>-ws-<sha8>`, then
+opens an issue with the image digest and links to the release notes and security advisories. A run that fails, on a
+conflict, the build or a test, is the other notice. When this branch has had no commit for 50 days the daily run adds
+an empty one, so that GitHub does not turn the schedule off after 60 days without activity.
 
 The fork goes away when upstream releases both fixes.

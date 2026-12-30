@@ -3,8 +3,11 @@ name: Follow releases
 # Once a day: if upstream has tagged a newer v<MINOR>.* release than the newest fork/v<MINOR>.*-ws branch, put the fork's
 # own commits of that branch (all but .github) on the new tag as fork/<tag>-ws, build it in upstream's build container,
 # run the tests of the changed code, and push upstream's distroless image of the tag with our binary in it to
-# ghcr.io/<owner>/envoy:<tag>-ws-<sha8>. The image is built and tested here; whoever uses it pins it by digest in a
-# reviewed commit of their own. A failed run (a conflict, a build or a test) is the notice: GitHub mails it.
+# ghcr.io/<owner>/envoy:<tag>-ws-<sha8>, and opens an issue with the image's digest and the release's notes, which
+# GitHub mails. The image is built and tested here; whoever uses it pins it by digest in a reviewed commit of their
+# own. A failed run (a conflict, a build or a test) is the other notice: GitHub mails that too.
+# GitHub turns a public repository's schedules off after 60 days with no activity: the daily run pushes an empty commit
+# to this branch when its last one is 50 days old.
 # workflow_dispatch with a ref rebuilds that branch. The build script is this branch's .github/fork-build.sh, copied
 # into the build directory, which upstream's container mounts as /build: the source tree stays upstream's and ours.
 # The new branch keeps upstream's .github: a push with this run's token starts no workflow, so upstream's do not run
@@ -41,6 +44,20 @@ jobs:
       ref: ${{ steps.pick.outputs.ref }}
       tag: ${{ steps.pick.outputs.tag }}
     steps:
+    - uses: actions/checkout@v4
+      if: github.event_name == 'schedule'
+      with:
+        path: keep
+    - name: Keep the schedule on
+      if: github.event_name == 'schedule'
+      working-directory: keep
+      run: |
+        age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+        echo "last commit $age days ago"
+        [ "$age" -ge 50 ] || exit 0
+        git config user.name github-actions && git config user.email github-actions@users.noreply.github.com
+        git commit -q --allow-empty -m "ci: keep the daily run on"
+        git push -q
     - name: Pick the branch to build
       id: pick
       env:
@@ -150,6 +167,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      issues: write
     steps:
     - uses: actions/download-artifact@v4
       with:
@@ -168,4 +186,9 @@ jobs:
         echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
         docker build -t "$ref" image
         docker push "$ref"
-        { echo "### $(docker inspect --format '{{index .RepoDigests 0}}' "$ref")"; echo "base $base"; } >> "$GITHUB_STEP_SUMMARY"
+        image=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref")
+        { echo "### $image"; echo "base $base"; } >> "$GITHUB_STEP_SUMMARY"
+        gh issue create -R "$GITHUB_REPOSITORY" --title "$TAG-ws image ready" --body "$(printf '%s\n' \
+          "Image: \`$image\`" "Tag: \`$ref\`" "Base: \`$base\`" "Branch: fork/$TAG-ws at $SHA" "" \
+          "Release notes: $UPSTREAM/releases/tag/$TAG" "Security advisories: $UPSTREAM/security/advisories" \
+          "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
