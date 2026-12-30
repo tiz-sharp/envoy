@@ -7,6 +7,8 @@ name: Follow releases
 # reviewed commit of their own. A failed run (a conflict, a build or a test) is the notice: GitHub mails it.
 # workflow_dispatch with a ref rebuilds that branch. The build script is this branch's .github/fork-build.sh, copied
 # into the build directory, which upstream's container mounts as /build: the source tree stays upstream's and ours.
+# The new branch keeps upstream's .github: a push with this run's token starts no workflow, so upstream's do not run
+# here; a person pushing to that branch would start them.
 
 on:
   schedule:
