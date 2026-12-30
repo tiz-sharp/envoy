@@ -1,0 +1,169 @@
+name: Follow releases
+
+# Once a day: if upstream has tagged a newer v<MINOR>.* release than the newest fork/v<MINOR>.*-ws branch, put the fork's
+# own commits of that branch (all but .github) on the new tag as fork/<tag>-ws, build it in upstream's build container,
+# run the tests of the changed code, and push upstream's distroless image of the tag with our binary in it to
+# ghcr.io/<owner>/envoy:<tag>-ws-<sha8>. The image is built and tested here; whoever uses it pins it by digest in a
+# reviewed commit of their own. A failed run (a conflict, a build or a test) is the notice: GitHub mails it.
+# workflow_dispatch with a ref rebuilds that branch. The build script is this branch's .github/fork-build.sh, copied
+# into the build directory, which upstream's container mounts as /build: the source tree stays upstream's and ours.
+
+on:
+  schedule:
+  - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: branch to build (fork/v1.40.2-ws); empty follows the newest tag
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  MINOR: v1.40
+  UPSTREAM: https://github.com/envoyproxy/envoy
+  ENVOY_DOCKER_BUILD_DIR: /mnt/build
+
+jobs:
+  follow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+    - name: Pick the branch to build
+      id: pick
+      env:
+        REF: ${{ inputs.ref }}
+      run: |
+        if [ -n "$REF" ]; then
+          tag=${REF#fork/}; echo "ref=$REF" >> "$GITHUB_OUTPUT"; echo "tag=${tag%-ws}" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        newest=$(git ls-remote --tags --refs "$UPSTREAM" "refs/tags/$MINOR.*" | sed 's|.*refs/tags/||' |
+          grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+        ours=$(git ls-remote --heads "https://github.com/$GITHUB_REPOSITORY" "refs/heads/fork/$MINOR.*-ws" |
+          sed 's|.*refs/heads/fork/||; s|-ws$||' | sort -V)
+        latest=$(tail -1 <<<"$ours")
+        echo "upstream $newest, ours $latest"
+        if [ -z "$newest" ] || grep -qx "$newest" <<<"$ours"; then echo "nothing new"; exit 0; fi
+        { echo "from=$latest"; echo "tag=$newest"; echo "ref=fork/$newest-ws"; } >> "$GITHUB_OUTPUT"
+    - name: Put our commits on the new tag
+      if: steps.pick.outputs.from
+      env:
+        FROM: ${{ steps.pick.outputs.from }}
+        TAG: ${{ steps.pick.outputs.tag }}
+      run: |
+        git init -q envoy && cd envoy
+        git config user.name github-actions && git config user.email github-actions@users.noreply.github.com
+        git remote add origin "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY"
+        git fetch -q --filter=blob:none origin "refs/heads/fork/$FROM-ws:refs/remotes/origin/fork/$FROM-ws"
+        git fetch -q --filter=blob:none "$UPSTREAM" "refs/tags/$FROM:refs/tags/$FROM" "refs/tags/$TAG:refs/tags/$TAG"
+        git checkout -q -b "fork/$TAG-ws" "$TAG"
+        # Commits touching only .github are the old branch's own CI: this workflow builds the new branch
+        for c in $(git rev-list --reverse "$FROM..origin/fork/$FROM-ws" -- . ':!.github'); do
+          git cherry-pick -x "$c" || { git cherry-pick --abort; echo "::error::$c does not apply on $TAG"; exit 1; }
+        done
+        git push -q origin "fork/$TAG-ws"
+        echo "### fork/$TAG-ws: $(git rev-list --count "$TAG..HEAD") commits on $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  format:
+    needs: follow
+    if: needs.follow.outputs.ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ needs.follow.outputs.ref }}
+    - uses: actions/checkout@v4
+      with:
+        path: .fork-ci
+        sparse-checkout: .github
+    - name: Check format and spelling
+      run: |
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
+        cp .fork-ci/.github/fork-build.sh "$ENVOY_DOCKER_BUILD_DIR/" && rm -rf .fork-ci
+        ./ci/run_envoy_docker.sh /build/fork-build.sh format
+
+  build:
+    needs: follow
+    if: needs.follow.outputs.ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+          /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$ENVOY_DOCKER_BUILD_DIR"
+        df -h / /mnt
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ needs.follow.outputs.ref }}
+    - uses: actions/checkout@v4
+      with:
+        path: .fork-ci
+        sparse-checkout: .github
+    - name: Cache key
+      id: sha
+      run: |
+        cp .fork-ci/.github/fork-build.sh "$ENVOY_DOCKER_BUILD_DIR/" && rm -rf .fork-ci
+        echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        echo "key=bazel-opt-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', '.github/config.yml') }}" >> "$GITHUB_OUTPUT"
+    - name: Restore Bazel disk cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/cache
+        key: ${{ steps.sha.outputs.key }}-${{ steps.sha.outputs.sha }}
+        restore-keys: ${{ steps.sha.outputs.key }}-
+    - name: Build and test
+      timeout-minutes: 330
+      run: ./ci/run_envoy_docker.sh /build/fork-build.sh build
+    - name: Save Bazel disk cache
+      if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/cache
+        key: ${{ steps.sha.outputs.key }}-${{ steps.sha.outputs.sha }}
+    - uses: actions/upload-artifact@v4
+      with:
+        name: envoy-${{ steps.sha.outputs.sha }}
+        path: ${{ env.ENVOY_DOCKER_BUILD_DIR }}/envoy
+        retention-days: 30
+
+  image:
+    needs: [follow, format, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: envoy-${{ needs.build.outputs.sha }}
+        path: image
+    - name: Build and push
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ needs.follow.outputs.tag }}
+        SHA: ${{ needs.build.outputs.sha }}
+      run: |
+        docker pull -q "envoyproxy/envoy:distroless-$TAG"
+        base=$(docker inspect --format '{{index .RepoDigests 0}}' "envoyproxy/envoy:distroless-$TAG")
+        ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/envoy:$TAG-ws-${SHA::8}"
+        printf 'FROM %s\nCOPY --chmod=755 envoy /usr/local/bin/envoy\n' "$base" > image/Dockerfile
+        echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        docker build -t "$ref" image
+        docker push "$ref"
+        { echo "### $(docker inspect --format '{{index .RepoDigests 0}}' "$ref")"; echo "base $base"; } >> "$GITHUB_STEP_SUMMARY"
